@@ -4,9 +4,13 @@
  */
 
 import { fetchAndParse, runHealthChecks, extractScte35, type Scte35Entry } from "@/lib/inspect"
+import { compareWithHistory, type PollHistory } from "@/lib/pollHistory"
 
 const STREAMS_KEY = "hls-inspector-streams"
 const MAX_EVENTS = 200
+
+/** What earlier polls saw, by stream id. In memory only: it means nothing after a reload. */
+const pollHistory = new Map<string, PollHistory>()
 
 export type StreamState = {
   status: "healthy" | "warning" | "error" | "none"
@@ -110,6 +114,7 @@ export function addStream(streams: Stream[], url: string, label: string | null):
 
 export function removeStream(streams: Stream[], id: string): Stream[] {
   const list = streams.filter((s) => s.id !== id)
+  pollHistory.delete(id)
   saveStreams(list)
   return list
 }
@@ -160,7 +165,9 @@ export async function runInspect(
     scte35: [],
   }
   try {
+    const startedAt = Date.now()
     const fetchResult = await fetchAndParse(url)
+    const finishedAt = Date.now()
     result.error = fetchResult.error ?? null
     result.master = fetchResult.master
     result.captions = fetchResult.captions ?? undefined
@@ -190,7 +197,9 @@ export async function runInspect(
       return result
     }
 
-    const checks = runHealthChecks(fetchResult)
+    const compared = compareWithHistory(pollHistory.get(streamId), fetchResult, { startedAt, finishedAt })
+    pollHistory.set(streamId, compared.history)
+    const checks = runHealthChecks(fetchResult, compared.events)
     result.checks = checks
     onInspectEvents(streamId, label, checks.events, pushEvent)
     if (checks.status === "error") result.status = "error"
