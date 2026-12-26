@@ -6,7 +6,9 @@ A **frontend-only** stream monitor for 24/7 FAST (Free Ad-Supported Streaming TV
 
 - **Stream list**: Add master or media playlist URLs; see status (healthy / warning / error) and last check time.
 - **Stream detail**: Side-by-side view — video preview (left) and inspection tabs (right). Variant selector to cycle through renditions; segment list per variant; SCTE-35 cues; raw playlist.
-- **Health checks**: Staleness (live), discontinuity detection, segment continuity, cross-rendition alignment.
+- **Health checks**: Discontinuity detection, overlong segments, cross-rendition alignment. For live playlists, each poll is also compared with the previous one:
+  - **Staleness**: warns when the playlist has not advanced for 3 target durations.
+  - **Segment continuity**: warns when the media sequence goes backwards or jumps ahead, or when a segment changes under the same sequence number.
 - **SCTE-35**: Parse and display `#EXT-X-CUE-OUT`, `#EXT-X-CUE-IN`, `#EXT-X-DATERANGE`, etc.; ad break advertised vs actual duration.
 - **Recent issues**: In-memory log (last 200). Stream list saved in **localStorage**.
 - **Background polling**: Streams re-inspected every 10 seconds in the browser.
@@ -19,6 +21,13 @@ npm run dev
 ```
 
 Open http://localhost:5173.
+
+## Checks
+
+```bash
+npm test
+npm run lint
+```
 
 ## Build & deploy
 

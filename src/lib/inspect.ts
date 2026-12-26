@@ -5,8 +5,11 @@
 
 import { parseMaster, parseMedia, isMasterPlaylist, parseExtXMediaFromRaw } from "./m3u8"
 
-const FETCH_HEADERS: HeadersInit = {
-  Accept: "application/vnd.apple.mpegurl,*/*",
+const FETCH_OPTIONS: RequestInit = {
+  headers: { Accept: "application/vnd.apple.mpegurl,*/*" },
+  redirect: "follow",
+  // A playlist from the browser's HTTP cache would look like a stalled stream.
+  cache: "no-store",
 }
 
 export type FetchResult = {
@@ -53,7 +56,7 @@ export async function fetchAndParse(url: string): Promise<FetchResult> {
     raw: null,
   }
   try {
-    const res = await fetch(url, { headers: FETCH_HEADERS, redirect: "follow" })
+    const res = await fetch(url, FETCH_OPTIONS)
     result.raw = await res.text()
     if (!res.ok) {
       result.error = `HTTP ${res.status}`
@@ -87,7 +90,7 @@ export async function fetchAndParse(url: string): Promise<FetchResult> {
           captions,
         }
         for (const pl of master.playlists) {
-          const mediaRes = await fetch(pl.uri, { headers: FETCH_HEADERS, redirect: "follow" })
+          const mediaRes = await fetch(pl.uri, FETCH_OPTIONS)
           const mediaText = await mediaRes.text()
           if (!mediaRes.ok) {
             result.media_playlists.push({ error: `HTTP ${mediaRes.status}`, segments: [] })
@@ -143,8 +146,12 @@ export async function fetchAndParse(url: string): Promise<FetchResult> {
 
 export type CheckEvent = { kind: string; message: string; severity: string }
 
-export function runHealthChecks(fetchResult: FetchResult): { status: string; events: CheckEvent[] } {
-  const events: CheckEvent[] = []
+/** `pollEvents`: findings from comparing this poll with earlier ones (see `compareWithHistory`). */
+export function runHealthChecks(
+  fetchResult: FetchResult,
+  pollEvents: CheckEvent[] = []
+): { status: string; events: CheckEvent[] } {
+  const events: CheckEvent[] = [...pollEvents]
   let status = "healthy"
   if (fetchResult.error) {
     events.push({ kind: "http_error", message: fetchResult.error, severity: "error" })
@@ -265,6 +272,17 @@ function parseCueOutContLine(line: string): {
   return { elapsed_seconds, cont_duration_seconds, scte35_value }
 }
 
+/** `#EXT-X-CUE-OUT`, but not `#EXT-X-CUE-OUT-CONT` */
+const CUE_OUT = /^#EXT-X-CUE-OUT(?!-CONT)/
+
+/** Break length from `#EXT-X-CUE-OUT:38.4` or `#EXT-X-CUE-OUT:DURATION=38.4`, with or without other attributes. */
+function parseCueOutDuration(line: string): number | undefined {
+  const m =
+    line.match(/[:,\s]DURATION="?(\d+(?:\.\d+)?)/i) ??
+    line.match(/^#EXT-X-CUE-OUT:\s*(\d+(?:\.\d+)?)\s*(?:,|$)/)
+  return m ? parseFloat(m[1]) : undefined
+}
+
 export function extractScte35(fetchResult: FetchResult): Scte35Entry[] {
   const out: Scte35Entry[] = []
   for (let mpIdx = 0; mpIdx < fetchResult.media_playlists.length; mpIdx++) {
@@ -275,43 +293,44 @@ export function extractScte35(fetchResult: FetchResult): Scte35Entry[] {
       ...(mp.uri ? { source_playlist_uri: mp.uri } : {}),
     }
     const rawLines = mp.raw_lines ?? (mp.raw ?? "").split("\n")
-    const segments = mp.segments ?? []
     let advertisedDuration: number | undefined
-    let cueOutIndex: number | undefined
+    let inBreak = false
+    let breakSeconds = 0
+    let segmentDuration = 0
     for (let idx = 0; idx < rawLines.length; idx++) {
       const line = rawLines[idx].trim()
-      if (line.startsWith("#EXT-X-CUE-OUT") && !line.includes("#EXT-X-CUE-OUT-CONT")) {
-        cueOutIndex = idx
-        const m = line.match(/DURATION=([\d.]+)/i)
-        advertisedDuration = m ? parseFloat(m[1]) : undefined
+      if (line.startsWith("#EXTINF:")) {
+        segmentDuration = parseFloat(line.slice("#EXTINF:".length)) || 0
+      } else if (line && !line.startsWith("#")) {
+        // A segment sits where its URI is, so a cue between #EXTINF and the URI still applies to it.
+        if (inBreak) breakSeconds += segmentDuration
+        segmentDuration = 0
       }
-      if (line.startsWith("#EXT-X-CUE-IN") && cueOutIndex != null) {
-        let segmentCount = 0
-        for (let i = cueOutIndex; i <= idx; i++) {
-          if (rawLines[i].startsWith("#EXTINF:")) segmentCount++
-        }
-        const segsInRange = segments.slice(0, segmentCount)
-        const actual = segsInRange.reduce((sum, s) => sum + (s.duration ?? 0), 0)
+      if (CUE_OUT.test(line)) {
+        inBreak = true
+        breakSeconds = 0
+        advertisedDuration = parseCueOutDuration(line)
+      }
+      if (line.startsWith("#EXT-X-CUE-IN") && inBreak) {
         if (advertisedDuration != null) {
           out.push({
             type: "AD_DURATION",
             advertised_seconds: advertisedDuration,
-            actual_seconds: Math.round(actual * 100) / 100,
-            delta_seconds: Math.round((actual - advertisedDuration) * 100) / 100,
+            actual_seconds: Math.round(breakSeconds * 100) / 100,
+            delta_seconds: Math.round((breakSeconds - advertisedDuration) * 100) / 100,
             ...src,
           })
         }
-        cueOutIndex = undefined
+        inBreak = false
         advertisedDuration = undefined
       }
-      if (line.startsWith("#EXT-X-CUE-OUT") && !line.includes("CONT")) {
-        const m = line.match(/DURATION=([\d.]+)/i)
+      if (CUE_OUT.test(line)) {
         const scteM = line.match(/SCTE35=(?:"([^"]*)"|'([^']*)'|([^\s,]+))/)
         const raw35 = (scteM?.[1] ?? scteM?.[2] ?? scteM?.[3] ?? "").trim()
         const scte35_value = (raw35.startsWith("0x") || raw35.startsWith("0X") ? raw35.slice(2) : raw35) || undefined
         out.push({
           type: "CUE-OUT",
-          duration_advertised: m ? parseFloat(m[1]) : undefined,
+          duration_advertised: advertisedDuration,
           raw: line,
           ...(scte35_value ? { scte35_value } : {}),
           ...src,
